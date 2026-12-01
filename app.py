@@ -20,6 +20,7 @@ from dash import (
 
 from core import (
     MONITOR_IDS, REFRESH_SECONDS, HISTORY_START, METRICS, COLS,
+    SEPA_ENABLED, SEPA_SITE_ID, SEPA_SITE_NAME,
     init_database, query, utc_str, parse_utc, read_status,
 )
 
@@ -91,6 +92,25 @@ SYMBOLS = ["circle", "square", "diamond", "triangle-up",
            "triangle-down", "cross", "x", "star"]
 COLOR = {m: PALETTE[i % len(PALETTE)] for i, m in enumerate(MONITOR_IDS)}
 SYMBOL = {m: SYMBOLS[i % len(SYMBOLS)] for i, m in enumerate(MONITOR_IDS)}
+# The SEPA station takes the next colour after the monitors.
+SEPA_COLOR = PALETTE[len(MONITOR_IDS) % len(PALETTE)]
+
+# Small values on the SEPA card: (pollutant as sent, label, unit, decimals).
+# The feed calls every value "conc_ppb"; these units are inferred from the
+# values and SEPA's AQI sub-indices, so confirm them with SEPA.
+SEPA_SMALL = [
+    ("PM10", "PM10", "µg/m³", 1),
+    ("TEMP", "Temp", "°C", 1),
+    ("RH", "Humidity", "%", 0),
+    ("NO2", "NO₂", "ppb", 1),
+    ("SO2", "SO₂", "ppb", 1),
+    ("CO", "CO", "ppm", 2),
+    ("O3", "O₃", "ppb", 1),
+    ("WS", "Wind", "m/s", 1),
+]
+# A SEPA value older than this is shown as "–" rather than as current
+# (wind arrives every 15 min, the rest every ~30 s).
+SEPA_MAX_AGE = timedelta(minutes=60)
 
 # Diverging scale for correlations: orange (-1), grey (0), blue (+1).
 DIVERGING = [[0, "#eb6834"], [0.5, "#e8e7e3"], [1, "#2a78d6"]]
@@ -197,6 +217,25 @@ def load_summary(monitors, start, end):
         f"GROUP BY location_id",
         [*monitors, utc_str(start), utc_str(end)],
     )
+
+
+def load_sepa_latest():
+    """(readings, aqi) for the SEPA station: the latest value of each
+    pollutant from the last SEPA_MAX_AGE, and the latest AQI row."""
+    since = utc_str(datetime.now(timezone.utc) - SEPA_MAX_AGE)
+    readings = query("""
+        SELECT r.pollutant, r.ts, r.value
+        FROM sepa_readings r
+        JOIN (SELECT pollutant, MAX(ts) AS ts FROM sepa_readings
+              WHERE site_id = ? AND ts >= ? GROUP BY pollutant) x
+          ON r.pollutant = x.pollutant AND r.ts = x.ts
+        WHERE r.site_id = ?
+    """, [SEPA_SITE_ID, since, SEPA_SITE_ID])
+    aqi = query("""
+        SELECT ts, aqi, category FROM sepa_aqi
+        WHERE site_id = ? AND ts >= ? ORDER BY ts DESC LIMIT 1
+    """, [SEPA_SITE_ID, since])
+    return readings, aqi
 
 
 def load_latest(monitors):
@@ -489,19 +528,23 @@ def fmt(value, dp):
     return "–" if value is None or pd.isna(value) else f"{value:,.{dp}f}"
 
 
-def monitor_card(m, names, latest):
-    rows = latest[latest["location_id"] == m]
+def reading_card(color, title, seen, pm25, small, tag=None, extra=None):
+    """A 'Latest readings' card: name, live/offline, big PM2.5 value with
+    its US EPA category, and a grid of small values.
+
+    seen: UTC datetime of the latest reading, or None if there is none.
+    small: [(label, formatted value, unit), ...]
+    """
     head = html.Div([
-        html.Span(className="swatch", style={"background": COLOR[m]}),
-        html.Span(names[m], className="card-title"),
+        html.Span(className="swatch", style={"background": color}),
+        html.Span(title, className="card-title"),
+        html.Span(tag, className="card-tag") if tag else None,
     ], className="card-head")
 
-    if rows.empty:
+    if seen is None:
         return html.Div([head, html.P("No readings yet.", className="muted")],
                         className="card monitor-card")
 
-    r = rows.iloc[0]
-    seen = parse_utc(r["ts"])
     age = datetime.now(timezone.utc) - seen
     minutes = int(age.total_seconds() // 60)
     if minutes < 1:
@@ -514,8 +557,8 @@ def monitor_card(m, names, latest):
         age_text = f"{minutes // 1440} days ago"
     offline = age > timedelta(minutes=STALE_MINUTES)
 
-    pm = r["pm25"]
-    if pd.notna(pm):
+    pm = pm25
+    if pm is not None and pd.notna(pm):
         band, band_color = aqi_band(pm)
         badge = html.Span([
             html.Span(className="dot", style={"background": band_color}),
@@ -523,15 +566,6 @@ def monitor_card(m, names, latest):
         ], className="aqi")
     else:
         badge = None
-
-    small = [
-        ("PM10", fmt(r["pm10"], 1), "µg/m³"),
-        ("Temp", fmt(r["temp"], 1), "°C"),
-        ("Humidity", fmt(r["rh"], 0), "%"),
-        ("CO₂", fmt(r["co2"], 0), "ppm"),
-        ("TVOC", fmt(r["tvoc"], 0), ""),
-        ("NOx", fmt(r["nox"], 0), ""),
-    ]
 
     return html.Div([
         head,
@@ -547,6 +581,7 @@ def monitor_card(m, names, latest):
             html.Span(" µg/m³ PM2.5", className="hero-unit"),
         ]),
         badge,
+        extra,
         html.Div([
             html.Div([html.Div(label, className="mini-label"),
                       html.Div([value, html.Span(f" {unit}",
@@ -556,6 +591,55 @@ def monitor_card(m, names, latest):
             for label, value, unit in small
         ], className="mini-grid"),
     ], className="card monitor-card")
+
+
+def monitor_card(m, names, latest):
+    rows = latest[latest["location_id"] == m]
+    if rows.empty:
+        return reading_card(COLOR[m], names[m], None, None, [])
+    r = rows.iloc[0]
+    small = [
+        ("PM10", fmt(r["pm10"], 1), "µg/m³"),
+        ("Temp", fmt(r["temp"], 1), "°C"),
+        ("Humidity", fmt(r["rh"], 0), "%"),
+        ("CO₂", fmt(r["co2"], 0), "ppm"),
+        ("TVOC", fmt(r["tvoc"], 0), ""),
+        ("NOx", fmt(r["nox"], 0), ""),
+    ]
+    return reading_card(COLOR[m], names[m], parse_utc(r["ts"]), r["pm25"],
+                        small)
+
+
+COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+
+
+def sepa_card(readings, aqi):
+    """Card for the SEPA reference station (see load_sepa_latest)."""
+    if readings.empty:
+        return reading_card(SEPA_COLOR, SEPA_SITE_NAME, None, None, [],
+                            tag="SEPA")
+    value = dict(zip(readings["pollutant"], readings["value"]))
+
+    def v(key, dp):
+        return fmt(value.get(key), dp)
+
+    wd = value.get("WD")
+    direction = "–" if wd is None or pd.isna(wd) else \
+        COMPASS[int((wd % 360 + 22.5) // 45) % 8]
+    small = [(label, v(key, dp), unit)
+             for key, label, unit, dp in SEPA_SMALL]
+    small.append(("Wind from", direction, ""))
+
+    extra = None
+    if not aqi.empty and pd.notna(aqi.iloc[0]["aqi"]):
+        a = aqi.iloc[0]
+        extra = html.Div(
+            f"SEPA's own AQI: {a['aqi']:.0f} ({a['category']})",
+            className="muted small")
+
+    seen = max(parse_utc(t) for t in readings["ts"])
+    return reading_card(SEPA_COLOR, SEPA_SITE_NAME, seen,
+                        value.get("PM2.5"), small, tag="SEPA", extra=extra)
 
 
 def card(title, body, subtitle=None, extra=None):
@@ -833,6 +917,8 @@ def update_page(monitors, quick, start_date, end_date, col, res_choice, _):
 
     latest = load_latest(monitors)
     cards = [monitor_card(m, names, latest) for m in monitors]
+    if SEPA_ENABLED:
+        cards.append(sepa_card(*load_sepa_latest()))
 
     series = load_series(monitors, start, end, resolution)
     hourly = series if resolution == "hour" else \

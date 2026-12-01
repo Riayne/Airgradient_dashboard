@@ -8,7 +8,8 @@ AirGradient outdoor monitors, and compares them side by side.
 - Pick which monitors to show, and any date range that has data
   (quick ranges: 24 h, 7 days, 30 days, 90 days, 1 year, all).
 - Latest reading per monitor, with its US EPA PM2.5 category and an
-  online/offline badge.
+  online/offline badge, plus a card for the Sindh EPA (SEPA) reference
+  station.
 - Charts for PM2.5, PM10, CO₂, temperature, humidity, TVOC and NOx:
   - line chart over time, with a zoom slider
   - average per monitor (bar chart)
@@ -21,7 +22,9 @@ AirGradient outdoor monitors, and compares them side by side.
 ## How the data flows
 
 ```
-monitors ──► AirGradient cloud ──► collector.py ──► SQLite file ──► app.py (website)
+monitors ──► AirGradient cloud (REST API) ──┐
+                                            ├─► collector.py ──► SQLite file ──► app.py (website)
+SEPA station ──► aqsindh.com (websocket) ───┘
 ```
 
 The project runs as **two separate processes**:
@@ -41,12 +44,36 @@ The project runs as **two separate processes**:
 Readings are stored in a local SQLite database (`data/airgradient.sqlite`,
 table `measurements`, one row per monitor per reading).
 
+### The SEPA station
+
+The collector also keeps a connection open to SEPA's live websocket
+(`SEPA_WS_URL`) and stores what it pushes in `sepa_readings` (one row per
+pollutant per minute) and `sepa_aqi` (SEPA's own AQI, one row per minute).
+Differences from the AirGradient monitors:
+
+- **No history.** The websocket only sends live values, so anything sent
+  while the collector is not running is lost. It cannot be backfilled.
+- **Reconnects itself.** Pings every 30 s detect a dead link; a link that is
+  open but silent for 5 minutes is dropped; reconnects back off from 5 s up
+  to 5 minutes so SEPA's server is not hammered.
+- **Demo messages** (`demo_mode: true`) are ignored.
+- **Units are inferred.** The feed labels every value `conc_ppb`. The card
+  shows PM in µg/m³, NO₂ / SO₂ / O₃ in ppb, CO in ppm, temperature in °C,
+  humidity in %, wind in m/s and degrees, based on the values and SEPA's
+  AQI sub-indices. Confirm with SEPA before publishing numbers.
+- **Two AQI figures.** The card's coloured category is the US EPA category
+  of the current PM2.5 value, like the other cards. "SEPA's own AQI" is
+  what SEPA publishes, which appears to use averaged values, so the two
+  can differ.
+- The website refreshes every `REFRESH_SECONDS`, so the card is at most
+  that old even though SEPA pushes every few seconds.
+
 | File | What to edit there |
 |---|---|
-| `app.py` | page layout, cards, charts, callbacks |
+| `app.py` | page layout, cards (`reading_card`, `monitor_card`, `sepa_card`), charts, callbacks |
 | `assets/style.css` | colours, spacing, card styling |
-| `core.py` | parameters shown (`METRICS`), database schema |
-| `collector.py` | how data is fetched from AirGradient |
+| `core.py` | parameters shown (`METRICS`), SEPA settings, database schema |
+| `collector.py` | how data is fetched from AirGradient and SEPA |
 
 ## Setup
 
@@ -103,6 +130,8 @@ Railway → *Variables*, Azure App Service → *Configuration*):
 | `MONITOR_IDS` | both | yes (keep private) |
 | `DATABASE_PATH`, `REFRESH_SECONDS`, `HISTORY_START` | both | no |
 | `DISPLAY_UTC_OFFSET_HOURS`, `DISPLAY_TZ_LABEL` | website | no |
+| `SEPA_WS_URL` | collector (website: on/off) | no |
+| `SEPA_SITE_ID`, `SEPA_SITE_NAME` | website | no |
 
 Run two services (e.g. two systemd units, or a web service plus a
 background worker on Render / Railway), both pointing at the same

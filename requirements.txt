@@ -5,6 +5,8 @@ pandas>=2.2
 numpy>=1.26
 scipy>=1.13
 requests>=2.32
+certifi>=2024.2
+websocket-client>=1.6
 python-dotenv>=1.0
 openpyxl>=3.1
 gunicorn>=22.0; platform_system != "Windows"

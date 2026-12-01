@@ -47,6 +47,14 @@ HISTORY_START = datetime.fromisoformat(
 DB_PATH = Path(os.getenv("DATABASE_PATH", "data/airgradient.sqlite"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+# Sindh EPA (SEPA) reference station, read from its live websocket.
+# Set SEPA_WS_URL to an empty value to turn the station off.
+SEPA_WS_URL = os.getenv("SEPA_WS_URL",
+                        "wss://api.aqsindh.com/ws/live").strip()
+SEPA_ENABLED = bool(SEPA_WS_URL)
+SEPA_SITE_ID = int(os.getenv("SEPA_SITE_ID", "1"))
+SEPA_SITE_NAME = os.getenv("SEPA_SITE_NAME", "SEPA station")
+
 
 # ============================================================
 # PARAMETERS
@@ -117,6 +125,30 @@ def init_database():
                 last_error TEXT,             -- NULL when the last poll worked
                 heartbeat TEXT NOT NULL      -- UTC, last poll attempt
             );
+
+            -- SEPA station readings, at most one row per pollutant per
+            -- minute (the last value received in that minute). Long
+            -- format, because the set of pollutants the station sends
+            -- changes (wind every 15 min, O3 sometimes empty).
+            CREATE TABLE IF NOT EXISTS sepa_readings (
+                site_id INTEGER NOT NULL,
+                pollutant TEXT NOT NULL,     -- as sent: PM2.5, NO2, TEMP, ...
+                ts TEXT NOT NULL,            -- UTC minute of recorded_at
+                value REAL,
+                received TEXT NOT NULL,      -- UTC, when it reached us
+                PRIMARY KEY (site_id, pollutant, ts)
+            ) WITHOUT ROWID;
+
+            -- SEPA's own AQI, at most one row per minute.
+            CREATE TABLE IF NOT EXISTS sepa_aqi (
+                site_id INTEGER NOT NULL,
+                ts TEXT NOT NULL,            -- UTC minute of recorded_at
+                aqi REAL,
+                category TEXT,
+                sub_indices TEXT,            -- JSON: pollutant -> sub-index
+                received TEXT NOT NULL,
+                PRIMARY KEY (site_id, ts)
+            ) WITHOUT ROWID;
         """)
 
 

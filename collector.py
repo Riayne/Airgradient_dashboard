@@ -9,20 +9,27 @@ Run it as its own long-running process, next to the website:
 It stores the latest reading of every monitor every REFRESH_SECONDS, and
 in the background downloads each monitor's history (10 days per request,
 newest first), filling in anything missed while it was not running.
+
+It also listens to the SEPA station's live websocket. That feed has no
+history: readings sent while the collector is not running are lost.
 Run exactly one collector per database.
 """
 
 import os
+import json
 import time
 import logging
 import threading
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 
+import certifi
 import requests
+import websocket
 
 from core import (
     MONITOR_IDS, REFRESH_SECONDS, HISTORY_START, METRICS, COLS,
+    SEPA_ENABLED, SEPA_WS_URL,
     connect, init_database, query, utc_str, parse_utc, save_rows,
     write_status,
 )
@@ -245,6 +252,131 @@ def backfill_worker():
 
 
 # ============================================================
+# SEPA STATION (live websocket)
+# ============================================================
+
+# The station pushes a reading every ~30 s per pollutant and an AQI update
+# about every second. Only the last value per minute is kept, and a
+# message is not written again if it changes nothing.
+SEPA_PING_SECONDS = 30      # websocket ping; a dead link drops in ~40 s
+SEPA_PING_TIMEOUT = 10
+SEPA_IDLE_SECONDS = 300     # connected but silent this long: reconnect
+SEPA_MAX_DELAY = 300        # longest wait between reconnect attempts
+
+_sepa_written = {}          # (table, site, pollutant) -> (minute, value)
+_sepa_link = {"ws": None, "last_message": 0.0}
+
+
+def to_float(value):
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def utc_minute(recorded_at):
+    """'2026-12-01T06:37:06.67+00:00' -> '2026-12-01 06:37:00' (UTC)."""
+    ts = datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return utc_str(ts.replace(second=0, microsecond=0))
+
+
+def save_sepa_message(data):
+    """Store one websocket message. Returns True if a row was written."""
+    kind = data.get("type")
+    site = data.get("site_id")
+    recorded = data.get("recorded_at")
+    if kind not in ("reading", "aqi") or site is None or not recorded:
+        return False
+    if data.get("demo_mode"):
+        return False                   # SEPA test data, not measurements
+
+    minute = utc_minute(recorded)
+    received = utc_str(datetime.now(timezone.utc))
+
+    if kind == "reading":
+        pollutant = data.get("pollutant")
+        if not pollutant:
+            return False
+        value = to_float(data.get("conc_ppb"))   # see README for units
+        key = ("reading", int(site), pollutant)
+        sql = ("INSERT OR REPLACE INTO sepa_readings "
+               "(site_id, pollutant, ts, value, received) "
+               "VALUES (?, ?, ?, ?, ?)")
+        params = (int(site), pollutant, minute, value, received)
+    else:
+        value = to_float(data.get("aqi_value"))
+        key = ("aqi", int(site), None)
+        sql = ("INSERT OR REPLACE INTO sepa_aqi "
+               "(site_id, ts, aqi, category, sub_indices, received) "
+               "VALUES (?, ?, ?, ?, ?, ?)")
+        params = (int(site), minute, value, data.get("category"),
+                  json.dumps(data.get("sub_indices") or {}), received)
+
+    if _sepa_written.get(key) == (minute, value):
+        return False
+    with closing(connect()) as con, con:
+        con.execute(sql, params)
+    _sepa_written[key] = (minute, value)
+    return True
+
+
+def sepa_on_message(ws, message):
+    _sepa_link["last_message"] = time.time()
+    try:
+        save_sepa_message(json.loads(message))
+    except Exception as error:     # one bad message must not stop the feed
+        log.warning("SEPA message skipped: %s", error)
+
+
+def sepa_watchdog():
+    """Force a reconnect if the link is open but nothing arrives."""
+    while True:
+        time.sleep(30)
+        ws = _sepa_link["ws"]
+        silent = time.time() - _sepa_link["last_message"]
+        if ws is not None and silent > SEPA_IDLE_SECONDS:
+            log.warning("SEPA feed silent for %ds; reconnecting.", silent)
+            _sepa_link["last_message"] = time.time()
+            ws.close()
+
+
+def sepa_worker():
+    """Stay connected to the SEPA websocket, reconnecting with backoff."""
+    delay = 5
+    while True:
+        started = time.time()
+        _sepa_link["last_message"] = started
+        ws = websocket.WebSocketApp(
+            SEPA_WS_URL,
+            on_open=lambda ws: log.info("SEPA feed connected."),
+            on_message=sepa_on_message,
+            on_error=lambda ws, error: log.warning(
+                "SEPA feed error: %s", type(error).__name__),
+        )
+        _sepa_link["ws"] = ws
+        try:
+            # certifi's CA list: this machine's built-in one is out of date
+            # and rejects SEPA's (valid) certificate.
+            ws.run_forever(
+                sslopt={"ca_certs": certifi.where()},
+                ping_interval=SEPA_PING_SECONDS,
+                ping_timeout=SEPA_PING_TIMEOUT,
+            )
+        except Exception as error:
+            log.warning("SEPA feed failed: %s", type(error).__name__)
+        _sepa_link["ws"] = None
+
+        # A connection that worked for a while: retry soon. Repeated quick
+        # failures: back off so we do not hammer SEPA's server.
+        delay = 5 if time.time() - started > 60 else \
+            min(delay * 2, SEPA_MAX_DELAY)
+        log.info("SEPA feed disconnected; reconnecting in %ds.", delay)
+        time.sleep(delay)
+
+
+# ============================================================
 # START
 # ============================================================
 
@@ -256,6 +388,11 @@ def main():
              len(MONITOR_IDS), REFRESH_SECONDS)
     threading.Thread(target=backfill_worker, daemon=True,
                      name="backfill").start()
+    if SEPA_ENABLED:
+        threading.Thread(target=sepa_worker, daemon=True,
+                         name="sepa").start()
+        threading.Thread(target=sepa_watchdog, daemon=True,
+                         name="sepa-watchdog").start()
     try:
         live_loop()
     except KeyboardInterrupt:
